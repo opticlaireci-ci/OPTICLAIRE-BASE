@@ -9,6 +9,7 @@ import {
 import { reinitialiserDonnees, type ResetCible } from '../services/resetService';
 import { useAuth } from '../contexts/AuthContext';
 import { TENANT } from '../config/tenant';
+import { SauvegardeDonnees } from '../components/SauvegardeDonnees';
 
 const ADMIN_ROLES = ['super_admin', 'admin', 'administrateur'];
 
@@ -143,6 +144,19 @@ export function EspaceAdministrateurPage() {
           )}
         </div>
       </div>
+
+      {/* Sauvegarde complète et restauration : administrateurs seulement (le
+          fichier contient toutes les données, salaires et mots de passe chiffrés). */}
+      {isAdmin && (
+        <div className="mb-6 p-4 bg-white rounded-lg border border-gray-200" data-testid="section-sauvegarde">
+          <div className="text-sm font-semibold text-gray-800 mb-1">Sauvegarde des données</div>
+          <p className="text-xs text-gray-500 mb-3">
+            Un fichier contenant <b>toutes</b> les données de l’application (ventes, clients, règlements, stock, réglages,
+            fichiers stockés, comptes). Il permet de tout restituer, même sur un nouveau projet Supabase.
+          </p>
+          <SauvegardeDonnees />
+        </div>
+      )}
 
       {resetOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: 'rgba(0,0,0,0.45)' }}>
