@@ -59,7 +59,7 @@ export function moduleFromPath(pathname: string | undefined): string | undefined
   if ([
     'espace-administrateur', 'gestion-magasins', 'utilisateurs', 'profils',
     'clients', 'rdv-retrait', 'rdv-en-ligne', 'geolocalisation',
-    'configurer-sync', 'test-sync', 'parametrage',
+    'configurer-sync', 'test-sync', 'parametrage', 'sauvegarde-donnees',
   ].includes(seg)) return 'admin';
   return 'general';
 }

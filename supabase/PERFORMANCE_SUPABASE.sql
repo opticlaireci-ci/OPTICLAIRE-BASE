@@ -30,11 +30,13 @@ DECLARE
   p record;
   q text;
   c text;
-  motif constant text := '(public\.)?(est_admin|mes_magasins_norm|mon_user_meta)\(\)';
+  -- \m : début de mot. Sans lui, « leclaire_caisse_est_admin() » (LECLAIRE)
+  -- était pris pour « est_admin() » et la règle réécrite devenait invalide.
+  motif constant text := '\m(public\.)?(est_admin|mes_magasins_norm|mon_user_meta)\(\)';
   -- mes_magasins_norm() renvoie un TABLEAU : « = ANY ((select f())) » serait lu
   -- comme une sous-requête ; la conversion ::text[] force l'expression tableau.
-  motif_tableau constant text := '(public\.)?mes_magasins_norm\(\)';
-  motif_scalaire constant text := '(public\.)?(est_admin|mon_user_meta)\(\)';
+  motif_tableau constant text := '\m(public\.)?mes_magasins_norm\(\)';
+  motif_scalaire constant text := '\m(public\.)?(est_admin|mon_user_meta)\(\)';
 BEGIN
   FOR p IN
     SELECT schemaname, tablename, policyname, qual, with_check

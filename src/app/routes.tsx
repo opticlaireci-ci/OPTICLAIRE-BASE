@@ -134,6 +134,7 @@ export const router = createBrowserRouter([
       { path: "gerer-magasin", lazy: lazyRoute(() => import("./pages/gestion-magasin/GererMagasinPage"), "GererMagasinPage") },
       { path: "gestion-magasins", lazy: lazyRoute(() => import("./pages/GestionMagasinsPage"), "GestionMagasinsPage") },
       { path: "espace-administrateur", lazy: lazyRoute(() => import("./pages/EspaceAdministrateurPage"), "EspaceAdministrateurPage") },
+      { path: "sauvegarde-donnees", lazy: lazyRoute(() => import("./pages/SauvegardePage"), "SauvegardePage") },
       { path: "rdv-retrait", lazy: lazyRoute(() => import("./pages/RdvRetraitGlobalPage"), "RdvRetraitGlobalPage") },
       { path: "rdv-en-ligne", lazy: lazyRoute(() => import("./pages/RdvEnLigneGlobalPage"), "RdvEnLigneGlobalPage") },
       { path: "call-center", lazy: lazyRoute(() => import("./pages/CallCenterGlobalPage"), "CallCenterGlobalPage") },

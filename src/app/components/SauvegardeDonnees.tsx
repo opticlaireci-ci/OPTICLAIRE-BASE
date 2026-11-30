@@ -3,18 +3,47 @@ import { Download, Upload, X, Loader2, ShieldCheck, AlertTriangle, CheckCircle2,
 import { useAuth } from '../contexts/AuthContext';
 import {
   creerSauvegarde, telechargerFichier, noterSauvegarde, lireDerniereSauvegarde, analyserSauvegarde, restaurerSauvegarde,
-  CLE_DERNIERE_SAUVEGARDE, SCRIPT_SAUVEGARDE,
+  CLE_DERNIERE_SAUVEGARDE,
   type Progression, type ManifesteSauvegarde, type AnalyseSauvegarde, type RapportRestauration,
 } from '../services/sauvegardeService';
 import { purgeBusinessCaches } from '../utils/secureStorage';
 
 const MOT_RESTAURATION = 'RESTAURER';
 const fmt = (n: number) => (Number(n) || 0).toLocaleString('fr-FR');
+/** « 1 fichier », « 2 fichiers » (0 et 1 au singulier, comme en français). */
+const nb = (n: number, mot: string) => `${fmt(n)} ${mot}${(Number(n) || 0) > 1 ? 's' : ''}`;
 const fmtDate = (iso?: string) => {
   const d = iso ? new Date(iso) : null;
   return d && !isNaN(d.getTime()) ? `${d.toLocaleDateString('fr-FR')} à ${d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}` : '—';
 };
 const taille = (octets: number) => octets >= 1024 * 1024 ? `${(octets / 1024 / 1024).toFixed(1)} Mo` : `${Math.max(1, Math.round(octets / 1024))} Ko`;
+
+/** Détail par application : OPTICLAIRE, LECLAIRE, ancienne base LECLAIRE (archive). */
+function DetailParties({ m }: { m: ManifesteSauvegarde }) {
+  const a = m.ancienneBaseLeclaire;
+  return (
+    <>
+      {m.parties && (
+        <>
+          <li data-testid="sauvegarde-partie-opticlaire"><b>OPTICLAIRE</b> : {nb(m.parties.opticlaire.tables, 'table')}, {nb(m.parties.opticlaire.lignes, 'ligne')}, {nb(m.parties.opticlaire.fichiers, 'fichier')}</li>
+          <li data-testid="sauvegarde-partie-leclaire"><b>LECLAIRE</b> : {nb(m.parties.leclaire.tables, 'table')}, {nb(m.parties.leclaire.lignes, 'ligne')}, {nb(m.parties.leclaire.fichiers, 'justificatif')}</li>
+        </>
+      )}
+      {m.structure && (
+        <li data-testid="sauvegarde-structure">
+          <b>Structure du projet</b> (nouveau Supabase) : {m.structure.fichier
+            ? `${nb(m.structure.tables, 'table')}, ${nb(m.structure.fonctions, 'fonction')}, ${nb(m.structure.regles, 'règle')} d’accès, droits, temps réel — NOUVEAU_PROJET.sql`
+            : <span className="text-amber-800">non jointe ({m.structure.erreur})</span>}
+        </li>
+      )}
+      {a && (
+        <li data-testid="sauvegarde-ancienne-base">
+          <b>Ancienne base LECLAIRE</b> (archive) : {a.fichier ? `${fmt(a.lignes)} éléments copiés` : <span className="text-amber-800">non jointe ({a.erreur})</span>}
+        </li>
+      )}
+    </>
+  );
+}
 
 function Barre({ p }: { p: Progression | null }) {
   if (!p) return null;
@@ -169,6 +198,7 @@ export function SauvegardeDonnees() {
               <ul className="list-disc pl-5">
                 <li>{fmt(sauvResultat.manifeste.totaux.tables)} tables, {fmt(sauvResultat.manifeste.totaux.lignes)} lignes</li>
                 <li>{fmt(sauvResultat.manifeste.totaux.fichiers)} fichiers stockés (ordonnances, justificatifs…)</li>
+                <DetailParties m={sauvResultat.manifeste} />
                 <li>{fmt(sauvResultat.manifeste.comptes.nombre)} comptes utilisateurs{sauvResultat.manifeste.comptes.motsDePasse ? ' (mots de passe chiffrés compris)' : ''}</li>
                 <li>Fichier : {taille(sauvResultat.blob.size)}</li>
               </ul>
@@ -201,8 +231,8 @@ export function SauvegardeDonnees() {
             <>
               <p>Pour retrouver l’application dans l’état d’une sauvegarde, par exemple sur un <b>nouveau projet Supabase</b>.</p>
               <ol className="list-decimal pl-5 text-xs text-gray-600 flex flex-col gap-1">
-                <li>Sur le nouveau projet : scripts d’installation du dossier « supabase », puis <code>{SCRIPT_SAUVEGARDE.split('/').pop()}</code>.</li>
-                <li>Script <code>comptes/RESTAURER_COMPTES.sql</code> de la sauvegarde (vos comptes et mots de passe), puis connexion avec votre compte administrateur.</li>
+                <li>Nouveau projet Supabase → SQL Editor : collez le fichier <code>NOUVEAU_PROJET.sql</code> de la sauvegarde → RUN (toute la structure et vos comptes).</li>
+                <li>Application et fonction serveur reliées au nouveau projet, puis connexion avec votre compte administrateur habituel.</li>
                 <li>Ici : choisissez le fichier .zip de la sauvegarde.</li>
               </ol>
               <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-lg border-2 border-dashed border-teal-300 text-teal-800 cursor-pointer hover:bg-teal-50">
@@ -218,11 +248,12 @@ export function SauvegardeDonnees() {
               <div className="bg-gray-50 border border-gray-200 rounded px-3 py-2">
                 <div>Sauvegarde du <b>{fmtDate(analyse.manifeste.date)}</b> — {analyse.manifeste.application}{analyse.manifeste.projet ? ` (projet ${analyse.manifeste.projet})` : ''}</div>
                 <div>{fmt(analyse.manifeste.totaux.tables)} tables, {fmt(analyse.manifeste.totaux.lignes)} lignes, {fmt(analyse.manifeste.totaux.fichiers)} fichiers, {fmt(analyse.manifeste.comptes.nombre)} comptes</div>
+                <ul className="list-disc pl-5 text-xs text-gray-700"><DetailParties m={analyse.manifeste} /></ul>
                 {analyse.projetCible && <div className="text-xs text-gray-500">Restauration vers le projet {analyse.projetCible}</div>}
               </div>
               {analyse.tablesAbsentes.length > 0 ? (
                 <p className="text-red-700 bg-red-50 border border-red-200 rounded px-3 py-2" data-testid="sauvegarde-tables-absentes">
-                  Tables absentes de ce projet : <b>{analyse.tablesAbsentes.join(', ')}</b>. Exécutez d’abord tous les scripts d’installation dans Supabase (SQL Editor), puis recommencez. Rien n’a été modifié.
+                  Tables absentes de ce projet : <b>{analyse.tablesAbsentes.join(', ')}</b>. Exécutez d’abord {analyse.manifeste.structure?.fichier ? <>le fichier <b>NOUVEAU_PROJET.sql</b> contenu dans la sauvegarde</> : 'tous les scripts d’installation'} dans Supabase (SQL Editor), puis recommencez. Rien n’a été modifié.
                 </p>
               ) : (
                 <>

@@ -69,6 +69,7 @@ import {
   Phone as PhoneIcon,
   AdminPanelSettings,
   Savings,
+  Backup as BackupIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../contexts/AuthContext';
 import { SessionIndicator } from '../components/SessionIndicator';
@@ -466,6 +467,8 @@ const menuItems: MenuItemType[] = [
     title: 'Espace Administrateur',
     icon: <AdminPanelSettings />,
     children: [
+      // Sauvegarde complète (OPTICLAIRE + LECLAIRE) et restauration : administrateurs.
+      { title: 'Sauvegarde des données', icon: <BackupIcon />, path: '/sauvegarde-donnees' },
       { title: 'Ajouter/Modifier Magasins', icon: <Settings />, path: '/gestion-magasins' },
       { title: 'RDV Retrait', icon: <EventAvailable />, path: '/rdv-retrait' },
       { title: 'RDV En Ligne', icon: <Event />, path: '/rdv-en-ligne' },

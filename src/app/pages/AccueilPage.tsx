@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 import {
   LayoutDashboard, Users, Store, RefreshCw, Receipt, UserPlus,
-  Calendar, Package, BarChart3, ArrowRight, Clock, Glasses,
+  Calendar, Package, BarChart3, ArrowRight, Clock, Glasses, DatabaseBackup,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { getMagasinLabel, getMagasins } from '../constants/magasins';
@@ -109,6 +109,7 @@ export function AccueilPage() {
         { title: 'Gestion Utilisateurs', desc: 'Comptes et accès', icon: <Users size={22} />, to: '/utilisateurs', color: '#7c3aed' },
         { title: 'Gestion Magasins', desc: 'Configurer les magasins', icon: <Store size={22} />, to: '/gestion-magasins', color: '#16a34a' },
         { title: 'Synchronisation', desc: 'État multi-appareils', icon: <RefreshCw size={22} />, to: '/synchronisation', color: '#d97706' },
+        { title: 'Sauvegarde des données', desc: 'OPTICLAIRE + LECLAIRE : télécharger, importer', icon: <DatabaseBackup size={22} />, to: '/sauvegarde-donnees', color: '#0f766e' },
       ]
     : estAssistante
     ? [

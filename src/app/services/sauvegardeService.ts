@@ -19,6 +19,7 @@
 import { Zip, ZipDeflate, ZipPassThrough, unzipSync, strToU8, strFromU8 } from 'fflate';
 import { supabase, serverFetch } from '../utils/supabaseClient';
 import { TENANT } from '../config/tenant';
+import { ANCIENNE_BASE_URL, ANCIENNE_BASE_CLE, ANCIENNE_TABLE } from '../leclaire/reprise';
 
 export const FORMAT_SAUVEGARDE = 'opticlaire-sauvegarde';
 export const VERSION_SAUVEGARDE = 1;
@@ -47,8 +48,19 @@ export interface ManifesteSauvegarde {
   stockage: { compartiments: any[]; fichiers: FichierSauvegarde[]; erreur?: string };
   comptes: { nombre: number; identites: number; motsDePasse: boolean; erreur?: string };
   totaux: { tables: number; lignes: number; fichiers: number; octetsFichiers: number };
+  /** Répartition par application (même projet Supabase). */
+  parties?: { opticlaire: PartieSauvegarde; leclaire: PartieSauvegarde };
+  /** Structure complète du projet (script NOUVEAU_PROJET.sql pour un nouveau Supabase). */
+  structure?: { fichier?: string; instructions: number; tables: number; fonctions: number; regles: number; erreur?: string };
+  /** Copie d'archive de l'ancienne base LECLAIRE (projet Supabase séparé). */
+  ancienneBaseLeclaire?: { projet: string; table: string; lignes: number; fichier?: string; erreur?: string };
   remarques: string[];
 }
+export interface PartieSauvegarde { tables: number; lignes: number; fichiers: number; nomsTables: string[] }
+
+/** Table ou espace de fichiers appartenant à LECLAIRE (caisse des ouvertures et missions). */
+export const estTableLeclaire = (nom: string) => /^leclaire_/i.test(nom);
+export const estEspaceLeclaire = (compartiment: string) => /^leclaire/i.test(compartiment);
 
 export class FonctionsSauvegardeAbsentes extends Error {
   constructor() {
@@ -96,13 +108,11 @@ function blocJson(v: unknown): string {
   return `$${balise}$${texte}$${balise}$::jsonb`;
 }
 
-/**
- * Script SQL autonome qui recrée les comptes (même identifiant, même mot de
- * passe) et leurs rôles (user_meta) sur un NOUVEAU projet : à exécuter dans
- * le SQL Editor AVANT l'import, pour pouvoir se connecter avec son compte
- * administrateur habituel.
- */
-function scriptComptes(comptes: any[], identites: any[], kvComptes: any[]): string {
+/** Une instruction SQL du script NOUVEAU_PROJET.sql (étape et objet pour le rapport). */
+export interface InstructionStructure { etape: string; objet: string; sql: string }
+
+/** Instructions SQL qui recréent les comptes (même identifiant, même mot de passe) et leurs rôles. */
+function instructionsComptes(comptes: any[], identites: any[], kvComptes: any[]): InstructionStructure[] {
   const preparer = comptes.map(u => ({
     ...u,
     confirmation_token: u.confirmation_token ?? '',
@@ -110,8 +120,7 @@ function scriptComptes(comptes: any[], identites: any[], kvComptes: any[]): stri
     email_change_token_new: u.email_change_token_new ?? '',
     email_change: u.email_change ?? '',
   }));
-  const inserer = (table: string, donnees: unknown, filtre: string) => `
-do $$
+  const inserer = (table: string, donnees: unknown, filtre: string) => `do $$
 declare
   donnees jsonb := ${blocJson(donnees)};
   cols text;
@@ -124,66 +133,178 @@ begin
      and exists (select 1 from jsonb_object_keys(donnees->0) k where k = c.column_name);
   execute format('insert into ${table} (%s) select %s from jsonb_populate_recordset(null::${table}, $1) x ${filtre} on conflict do nothing', cols, cols)
     using donnees;
-end $$;`;
+end $$`;
+  return [
+    { etape: 'Comptes', objet: `${comptes.length} comptes`, sql: inserer('auth.users', preparer, `where not exists (select 1 from auth.users u where u.id = x.id or lower(u.email) = lower(x.email))`) },
+    { etape: 'Comptes', objet: `${identites.length} identités`, sql: inserer('auth.identities', identites, `where exists (select 1 from auth.users u where u.id = x.user_id)`) },
+    {
+      etape: 'Comptes', objet: 'rôles, magasins et accès',
+      sql: `insert into public.kv_store_10865fd7 as kv (key, value)
+select r->>'key', r->'value' from jsonb_array_elements(${blocJson(kvComptes)}) r
+on conflict (key) do update set value = excluded.value where kv.value is distinct from excluded.value`,
+    },
+  ];
+}
+
+/**
+ * Script SQL autonome qui recrée les comptes (même identifiant, même mot de
+ * passe) et leurs rôles (user_meta). Inclus aussi dans NOUVEAU_PROJET.sql.
+ */
+function scriptComptes(comptes: any[], identites: any[], kvComptes: any[]): string {
   return `-- ============================================================================
 --  ${TENANT.nom} — RECRÉER LES COMPTES UTILISATEURS SUR UN NOUVEAU PROJET
 --  (généré avec la sauvegarde du ${new Date().toLocaleString('fr-FR')})
 --
---  Supabase (NOUVEAU projet) → SQL Editor → New query → coller TOUT ce
---  fichier → RUN. À faire APRÈS les scripts d'installation et AVANT d'importer
---  la sauvegarde depuis l'application.
+--  Inutile si vous avez exécuté NOUVEAU_PROJET.sql : il contient déjà ces
+--  comptes. À utiliser seulement sur un projet installé autrement.
 --
---  Recrée chaque compte avec le MÊME identifiant et le MÊME mot de passe, ainsi
---  que ses rôles et magasins : vous vous connectez ensuite avec votre compte
---  administrateur habituel, puis Espace Administrateur → « Importer une
---  sauvegarde ».
+--  Supabase (NOUVEAU projet) → SQL Editor → New query → coller TOUT ce
+--  fichier → RUN. Recrée chaque compte avec le MÊME identifiant et le MÊME
+--  mot de passe, ainsi que ses rôles et magasins.
 --  Un compte dont l'identifiant ou l'adresse existe déjà n'est pas modifié.
 --
 --  CONFIDENTIEL : contient les mots de passe chiffrés. Ne le partagez pas.
 -- ============================================================================
-${inserer('auth.users', preparer, `where not exists (select 1 from auth.users u where u.id = x.id or lower(u.email) = lower(x.email))`)}
-${inserer('auth.identities', identites, `where exists (select 1 from auth.users u where u.id = x.user_id)`)}
-
--- Rôles, magasins et accès de chaque compte (table clé/valeur de l'application).
-insert into public.kv_store_10865fd7 (key, value)
-select r->>'key', r->'value' from jsonb_array_elements(${blocJson(kvComptes)}) r
-on conflict (key) do update set value = excluded.value;
-
+${instructionsComptes(comptes, identites, kvComptes).map(i => `\n-- ${i.objet}\n${i.sql};\n`).join('')}
 select 'Comptes présents' as element, count(*)::text as nombre from auth.users
 union all
 select 'Rôles enregistrés', count(*)::text from public.kv_store_10865fd7 where key like 'user_meta:%';
 `;
 }
 
+const litteral = (t: string) => `'${String(t ?? '').replace(/'/g, "''")}'`;
+
+/**
+ * Script UNIQUE pour un NOUVEAU projet Supabase : toute la structure (tables,
+ * fonctions, règles d'accès, droits, déclencheurs, temps réel, espaces de
+ * fichiers) puis les comptes. Chaque instruction est exécutée à part : une
+ * erreur n'arrête pas les autres, elles sont retentées (ordre), puis listées.
+ * Relançable : ce qui existe déjà est laissé tel quel.
+ */
+export function scriptNouveauProjet(structure: InstructionStructure[], comptes: InstructionStructure[], infos: { date: string; projet: string; tables: number; comptes: number }): string {
+  const toutes = [...structure, ...comptes];
+  let balise = 'np';
+  while (toutes.some(i => i.sql.includes(`$${balise}$`))) balise += 'x';
+  const valeurs = toutes.map((i, n) => `(${n + 1}, ${litteral(i.etape)}, ${litteral(i.objet)}, $${balise}$${i.sql}$${balise}$)`).join(',\n');
+  return `-- ============================================================================
+--  OPTICLAIRE + LECLAIRE (${TENANT.nomComplet || TENANT.nom}) — NOUVEAU PROJET SUPABASE
+--  Structure complète + comptes, d'après la sauvegarde du ${new Date(infos.date).toLocaleString('fr-FR')}
+--  (projet d'origine : ${infos.projet || 'inconnu'}).
+--
+--  1. Créez un nouveau projet sur supabase.com.
+--  2. Dans ce projet : SQL Editor → New query → collez TOUT ce fichier → RUN.
+--     Résultat attendu, première ligne : « NOUVEAU PROJET PRÊT ».
+--  3. Déployez la fonction serveur et l'application reliées au nouveau projet
+--     (voir LISEZ-MOI.txt).
+--  4. Connectez-vous avec votre compte administrateur habituel, puis
+--     Espace Administrateur → Sauvegarde des données → Importer une sauvegarde.
+--
+--  Recrée à l'identique : les ${infos.tables} tables, les fonctions, les règles d'accès,
+--  les droits, les déclencheurs, le temps réel, les espaces de fichiers, et les
+--  ${infos.comptes} comptes (mêmes adresses, mêmes mots de passe, mêmes rôles).
+--  Ne contient aucune vente ni aucun client : les données reviennent à l'étape 4.
+--  Relançable sans risque : ce qui existe déjà est laissé tel quel.
+--
+--  CONFIDENTIEL : contient les mots de passe chiffrés. Ne le partagez pas.
+-- ============================================================================
+
+set check_function_bodies = off;
+create temp table if not exists nouveau_projet (n integer primary key, etape text not null, objet text, instruction text not null, etat text, erreur text);
+truncate nouveau_projet;
+
+insert into nouveau_projet (n, etape, objet, instruction) values
+${valeurs};
+
+do $execution$
+declare
+  r record;
+  passe integer;
+begin
+  for passe in 1..3 loop
+    for r in select n, etape, instruction from pg_temp.nouveau_projet where etat is null or etat = 'erreur' order by n loop
+      begin
+        execute r.instruction;
+        update pg_temp.nouveau_projet set etat = 'fait', erreur = null where n = r.n;
+      exception
+        when duplicate_table or duplicate_object or duplicate_schema or duplicate_function or invalid_table_definition then
+          update pg_temp.nouveau_projet set etat = 'déjà présent', erreur = null where n = r.n;
+        when others then
+          -- Extension proposée par l'ancien projet mais pas par celui-ci (version
+          -- différente de Supabase) : signalée, sans bloquer le reste.
+          update pg_temp.nouveau_projet set etat = case when r.etape = 'Extensions' then 'non disponible' else 'erreur' end, erreur = sqlerrm where n = r.n;
+      end;
+    end loop;
+    exit when not exists (select 1 from pg_temp.nouveau_projet where etat = 'erreur');
+  end loop;
+end $execution$;
+
+select ordre, etape, objet, detail from (
+  select 0 as ordre, 'RÉSULTAT' as etape, '' as objet,
+         case when count(*) filter (where etat = 'erreur') = 0
+              then format('NOUVEAU PROJET PRÊT : %s éléments créés, %s déjà présents. Étape suivante : déployer l''application, se connecter, puis « Importer une sauvegarde ».',
+                          count(*) filter (where etat = 'fait'), count(*) filter (where etat = 'déjà présent'))
+              else format('%s ERREUR(S) sur %s éléments : voir les lignes « ERREUR » ci-dessous. Tout le reste est en place ; ce script peut être relancé.',
+                          count(*) filter (where etat = 'erreur'), count(*))
+         end as detail
+    from pg_temp.nouveau_projet
+  union all
+  select 1000 + min(n), etape, '', format('%s faits, %s déjà présents, %s erreurs',
+         count(*) filter (where etat = 'fait'), count(*) filter (where etat = 'déjà présent'), count(*) filter (where etat = 'erreur'))
+    from pg_temp.nouveau_projet group by etape
+  union all
+  select 100000 + n, etape, objet, 'ERREUR : ' || erreur from pg_temp.nouveau_projet where etat = 'erreur'
+  union all
+  select 200000 + n, etape, objet, 'Remarque : extension non disponible sur ce projet (' || erreur || ')' from pg_temp.nouveau_projet where etat = 'non disponible'
+) resultat
+order by ordre;
+`;
+}
+
 function notice(m: ManifesteSauvegarde): string {
-  return `${TENANT.nom} — SAUVEGARDE COMPLÈTE DU ${new Date(m.date).toLocaleString('fr-FR')}
+  return `OPTICLAIRE + LECLAIRE (${TENANT.nomComplet || TENANT.nom}) — SAUVEGARDE COMPLÈTE DU ${new Date(m.date).toLocaleString('fr-FR')}
 ${'='.repeat(70)}
 
 Contenu
-  • ${m.totaux.tables} tables, ${m.totaux.lignes.toLocaleString('fr-FR')} lignes (dossier « tables ») ;
-  • ${m.totaux.fichiers} fichiers stockés : ordonnances, justificatifs… (dossier « stockage ») ;
-  • ${m.comptes.nombre} comptes utilisateurs${m.comptes.motsDePasse ? ' avec leurs mots de passe chiffrés' : ''} (dossier « comptes ») ;
+  • ${m.totaux.tables} tables, ${m.totaux.lignes.toLocaleString('fr-FR')} lignes (dossier « tables ») ;${m.parties ? `
+      – OPTICLAIRE : ${m.parties.opticlaire.tables} tables, ${m.parties.opticlaire.lignes.toLocaleString('fr-FR')} lignes, ${m.parties.opticlaire.fichiers} fichiers (ordonnances…) ;
+      – LECLAIRE : ${m.parties.leclaire.tables} tables, ${m.parties.leclaire.lignes.toLocaleString('fr-FR')} lignes, ${m.parties.leclaire.fichiers} justificatifs ;` : ''}
+  • ${m.totaux.fichiers} fichiers stockés : ordonnances, justificatifs… (dossier « stockage ») ;${m.ancienneBaseLeclaire?.fichier ? `
+  • copie d'archive de l'ancienne base LECLAIRE (${m.ancienneBaseLeclaire.lignes} éléments, dossier
+    « leclaire_ancienne_base ») : LECLAIRE → Reprise des données → fichier de secours ;` : ''}
+  • ${m.comptes.nombre} comptes utilisateurs${m.comptes.motsDePasse ? ' avec leurs mots de passe chiffrés' : ''} (dossier « comptes ») ;${m.structure?.fichier ? `
+  • NOUVEAU_PROJET.sql : la structure complète du projet (${m.structure.tables} tables, ${m.structure.fonctions} fonctions,
+    ${m.structure.regles} règles d'accès, droits, déclencheurs, temps réel, espaces de fichiers)
+    et les comptes, pour recréer le projet à l'identique sur un nouveau Supabase ;` : ''}
   • manifest.json : liste détaillée (nombre de lignes de chaque table).
 ${m.remarques.length ? `\nRemarques\n${m.remarques.map(r => `  • ${r}`).join('\n')}\n` : ''}
 CONFIDENTIEL : ce fichier contient toutes les données de l'application
 (ventes, clients, salaires, mots de passe chiffrés). Gardez-le en lieu sûr.
 
-RESTAURER SUR UN NOUVEAU PROJET SUPABASE
-  1. Créez le projet et exécutez dans son SQL Editor les scripts d'installation
+RESTAURER SUR UN NOUVEAU PROJET SUPABASE (tout retrouver comme le jour de la sauvegarde)
+${m.structure?.fichier ? `  1. Créez un nouveau projet sur supabase.com.
+  2. Dans ce projet : SQL Editor → New query → collez TOUT le fichier
+     NOUVEAU_PROJET.sql de cette sauvegarde → RUN. Il recrée toute la structure
+     et vos comptes (mêmes mots de passe). Résultat : « NOUVEAU PROJET PRÊT ».` : `  1. Créez le projet et exécutez dans son SQL Editor les scripts d'installation
      du dossier « supabase » de l'application (INSTALLATION_NOUVEAU_PROJET.sql,
      puis les autres scripts), puis ${SCRIPT_SAUVEGARDE.split('/').pop()}.
-  2. Déployez la fonction serveur (supabase/functions/server) avec ses secrets
-     (clé SMS, OWNER_EMAIL… : ils ne sont pas dans la base, notez-les à part),
-     et l'application reliée à ce nouveau projet (adresse et clé du projet).
-  3. Exécutez dans le SQL Editor le fichier comptes/RESTAURER_COMPTES.sql de
-     cette sauvegarde : vos comptes et mots de passe sont recréés.
+  2. Exécutez dans le SQL Editor le fichier comptes/RESTAURER_COMPTES.sql de
+     cette sauvegarde : vos comptes et mots de passe sont recréés.`}
+  3. Reliez l'application au nouveau projet :
+     • Vercel → Settings → Environment Variables : VITE_SUPABASE_PROJECT_ID
+       (identifiant du projet) et VITE_SUPABASE_ANON_KEY (clé « anon public »,
+       Project Settings → API), puis redéployez ;
+     • déployez la fonction serveur (supabase/functions/server) sur le nouveau
+       projet, avec ses secrets (clé SMS, OWNER_EMAIL… : ils ne sont pas dans
+       la base, notez-les à part).
   4. Connectez-vous avec votre compte administrateur habituel, puis
-     Espace Administrateur → « Importer une sauvegarde » → choisissez ce fichier.
-  5. À la fin, rechargez l'application : tout est revenu à l'état de la sauvegarde.
+     Espace Administrateur → « Sauvegarde des données » → « Importer une
+     sauvegarde » → choisissez ce fichier → tapez RESTAURER.
+  5. À la fin, rechargez l'application (sur chaque appareil) : ventes, clients,
+     stock, caisse LECLAIRE, fichiers, réglages… tout est revenu.
 
-  Si Supabase refuse de recréer les comptes (étape 3), créez votre compte
-  administrateur avec l'écran d'installation, importez la sauvegarde, puis
-  recréez les autres comptes dans « Gestion des utilisateurs ».
+  Si Supabase refuse de recréer les comptes, créez votre compte administrateur
+  avec l'écran d'installation, importez la sauvegarde, puis recréez les autres
+  comptes dans « Gestion des utilisateurs ».
 `;
 }
 
@@ -287,17 +408,86 @@ export async function creerSauvegarde(onProgres: SurProgres = () => {}): Promise
     if (corps?.success && Array.isArray(corps.data)) ajouter('comptes/utilisateurs.json', JSON_OCTETS(corps.data));
   } catch { /* fonction serveur injoignable : la table des rôles est déjà sauvegardée */ }
 
-  // 4. Manifeste et notice
+  // 3 bis. Structure complète → NOUVEAU_PROJET.sql (nouveau projet Supabase
+  //        recréé à l'identique en un seul script, comptes compris).
+  onProgres({ etape: 'Structure du projet', fait: 0, total: 1 });
+  let structure: ManifesteSauvegarde['structure'];
+  try {
+    const { data, error } = await supabase.rpc('sauvegarde_structure');
+    if (error) throw new Error(/function|fonction|schema cache|does not exist|not find/i.test(error.message || '')
+      ? `fonction absente : exécutez à nouveau ${SCRIPT_SAUVEGARDE} (version à jour) dans Supabase`
+      : error.message);
+    const instructions: InstructionStructure[] = Array.isArray((data as any)?.instructions) ? (data as any).instructions : [];
+    if (!instructions.length) throw new Error('structure vide');
+    for (const r of Array.isArray((data as any)?.remarques) ? (data as any).remarques : []) remarques.push(String(r));
+    const fichier = 'NOUVEAU_PROJET.sql';
+    ajouter(fichier, strToU8(scriptNouveauProjet(instructions, instructionsComptes(listeComptes, listeIdentites, kvComptes),
+      { date: date.toISOString(), projet: projetActuel(), tables: inventaire.length, comptes: listeComptes.length })));
+    const compter = (etape: string) => instructions.filter(x => x.etape === etape).length;
+    structure = { fichier, instructions: instructions.length, tables: compter('Tables'), fonctions: compter('Fonctions'), regles: instructions.filter(x => x.etape === "Règles d'accès" && /^create policy/i.test(x.sql)).length };
+  } catch (e: any) {
+    structure = { instructions: 0, tables: 0, fonctions: 0, regles: 0, erreur: String(e?.message || e) };
+    remarques.push(`Structure du projet non jointe (${structure.erreur}). Les données sont bien sauvegardées ; pour un nouveau projet, utilisez alors les scripts du dossier « supabase ».`);
+  }
+
+  // 4. Ancienne base LECLAIRE (projet séparé, lecture seule) : copie d'archive.
+  //    Format { key, value } : l'outil « Reprise des données » de LECLAIRE sait
+  //    la relire (fichier de secours) si un jour il fallait reprendre ce contenu.
+  onProgres({ etape: 'Ancienne base LECLAIRE', fait: 0, total: 1 });
+  let ancienneBaseLeclaire: ManifesteSauvegarde['ancienneBaseLeclaire'];
+  {
+    const projet = (() => { try { return new URL(ANCIENNE_BASE_URL).host; } catch { return ANCIENNE_BASE_URL; } })();
+    try {
+      const lignes: Array<{ key: string; value: unknown }> = [];
+      for (let decalage = 0; decalage < 1_000_000; decalage += 200) {
+        // 30 s au plus par page : un projet en pause ne bloque pas la sauvegarde.
+        const arret = new AbortController();
+        const minuterie = setTimeout(() => arret.abort(), 30_000);
+        const rep = await fetch(`${ANCIENNE_BASE_URL}/rest/v1/${ANCIENNE_TABLE}?select=key,value&order=key.asc&offset=${decalage}&limit=200`, {
+          headers: { apikey: ANCIENNE_BASE_CLE, Authorization: `Bearer ${ANCIENNE_BASE_CLE}`, Accept: 'application/json' },
+          signal: arret.signal,
+        }).catch((e: any) => { throw new Error(e?.name === 'AbortError' ? 'pas de réponse en 30 secondes' : 'projet injoignable'); })
+          .finally(() => clearTimeout(minuterie));
+        if (!rep.ok) throw new Error(`lecture refusée (${rep.status})`);
+        const page = await rep.json();
+        if (!Array.isArray(page)) throw new Error('réponse inattendue');
+        lignes.push(...page);
+        if (page.length < 200) break;
+      }
+      const fichier = `leclaire_ancienne_base/${ANCIENNE_TABLE}.json`;
+      ajouter(fichier, JSON_OCTETS(lignes));
+      ancienneBaseLeclaire = { projet, table: ANCIENNE_TABLE, lignes: lignes.length, fichier };
+    } catch (e: any) {
+      ancienneBaseLeclaire = { projet, table: ANCIENNE_TABLE, lignes: 0, erreur: String(e?.message || e) };
+      remarques.push(`Ancienne base LECLAIRE (archive) non jointe : ${ancienneBaseLeclaire.erreur}. Les données LECLAIRE d'OPTICLAIRE sont, elles, bien sauvegardées.`);
+    }
+  }
+
+  // Répartition OPTICLAIRE / LECLAIRE (affichage et vérification).
+  const partie = (estLeclaire: boolean): PartieSauvegarde => {
+    const t = tables.filter(x => estTableLeclaire(x.nom) === estLeclaire);
+    return {
+      tables: t.length,
+      lignes: t.reduce((n, x) => n + x.lignesSauvegardees, 0),
+      fichiers: fichiers.filter(f => f.sauvegarde && estEspaceLeclaire(f.compartiment) === estLeclaire).length,
+      nomsTables: t.map(x => x.nom),
+    };
+  };
+
+  // 5. Manifeste et notice
   const manifeste: ManifesteSauvegarde = {
     format: FORMAT_SAUVEGARDE,
     version: VERSION_SAUVEGARDE,
     date: date.toISOString(),
-    application: TENANT.nom,
+    application: `OPTICLAIRE + LECLAIRE (${TENANT.nomComplet || TENANT.nom})`,
     projet: projetActuel(),
     tables,
     stockage: { compartiments: Array.isArray(stockage?.compartiments) ? stockage.compartiments : [], fichiers, ...(stockage?.erreur ? { erreur: stockage.erreur } : {}) },
     comptes: { nombre: listeComptes.length, identites: listeIdentites.length, motsDePasse: listeComptes.some(u => !!u?.encrypted_password), ...(comptes?.erreur ? { erreur: comptes.erreur } : {}) },
     totaux: { tables: tables.length, lignes: luesTotal, fichiers: fichiers.filter(f => f.sauvegarde).length, octetsFichiers },
+    parties: { opticlaire: partie(false), leclaire: partie(true) },
+    structure,
+    ancienneBaseLeclaire,
     remarques,
   };
   ajouter('LISEZ-MOI.txt', strToU8(notice(manifeste)));
@@ -307,7 +497,8 @@ export async function creerSauvegarde(onProgres: SurProgres = () => {}): Promise
   if (erreurZip) throw new Error(`Création du fichier de sauvegarde : ${String((erreurZip as any)?.message || erreurZip)}`);
 
   const horodatage = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}_${String(date.getHours()).padStart(2, '0')}h${String(date.getMinutes()).padStart(2, '0')}`;
-  const nomFichier = `${TENANT.nom}_sauvegarde_complete_${horodatage}.zip`;
+  // Un seul fichier pour les deux applications (même projet Supabase).
+  const nomFichier = `OPTICLAIRE-LECLAIRE_sauvegarde_complete_${horodatage}.zip`;
   onProgres({ etape: 'Terminé', fait: 1, total: 1 });
   return { blob: new Blob(morceauxZip as BlobPart[], { type: 'application/zip' }), nomFichier, manifeste };
 }
@@ -431,7 +622,7 @@ export interface RapportRestauration {
  */
 export async function restaurerSauvegarde(analyse: AnalyseSauvegarde, onProgres: SurProgres = () => {}): Promise<RapportRestauration> {
   if (analyse.tablesAbsentes.length) {
-    throw new Error(`Tables absentes de ce projet : ${analyse.tablesAbsentes.join(', ')}. Exécutez d'abord tous les scripts d'installation dans Supabase, puis recommencez.`);
+    throw new Error(`Tables absentes de ce projet : ${analyse.tablesAbsentes.join(', ')}. Exécutez d'abord ${analyse.manifeste.structure?.fichier ? 'le fichier NOUVEAU_PROJET.sql de la sauvegarde' : 'tous les scripts d\'installation'} dans Supabase (SQL Editor), puis recommencez.`);
   }
   const { manifeste, octets } = analyse;
   const rapport: RapportRestauration = { tables: [], fichiers: { restaures: 0, echecs: [] }, comptes: { crees: 0 }, compteurs: 0, problemes: [] };
