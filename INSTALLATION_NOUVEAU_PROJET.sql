@@ -664,6 +664,29 @@ begin
 end $$;
 
 
+-- ── Page de connexion : mode festif et textes, lisibles SANS session ────────
+-- (voir MODE_FESTIF_CONNEXION_2026-12-08.sql) : ces réglages d'affichage
+-- seulement, aucune autre donnée de app_data.
+create or replace function public.mode_festif_public()
+returns jsonb
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select jsonb_build_object(
+    'mode', (select case jsonb_typeof(a.value) when 'array' then a.value else a.value -> 'value' end
+               from public.app_data a where a.key = 'leclaire_mode_festif'),
+    'custom', (select case jsonb_typeof(a.value) when 'array' then a.value else a.value -> 'value' end
+                 from public.app_data a where a.key = 'leclaire_modes_custom'),
+    'login', (select case jsonb_typeof(a.value) when 'array' then a.value else a.value -> 'value' end
+                from public.app_data a where a.key = 'leclaire_login_settings')
+  );
+$$;
+revoke all on function public.mode_festif_public() from public;
+grant execute on function public.mode_festif_public() to anon, authenticated, service_role;
+
+
 -- ############################################################################
 -- #  PARTIE 5 / 5 — VÉRIFICATIONS
 -- ############################################################################

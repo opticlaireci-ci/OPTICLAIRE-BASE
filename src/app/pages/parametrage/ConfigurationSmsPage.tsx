@@ -2,7 +2,8 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router';
 import { ArrowLeft, Save, Send } from 'lucide-react';
 import { CompteurSms } from '../../components/CompteurSms';
-import { loadConfigSms, saveConfigSms, type ConfigSms, getStatistiquesSms, envoyerSmsReel, isSmsConfigure, loadCreditsSms, setCreditsSms, etatCreditSms, SMS_CREDITS_EVENT } from '../../services/smsService';
+import { CreditOrangeSms } from '../../components/CreditOrangeSms';
+import { loadConfigSms, saveConfigSms, type ConfigSms, getStatistiquesSms, envoyerSmsReel, isSmsConfigure, loadCreditsSms, setCreditsSms, etatCreditSms, SMS_CREDITS_EVENT, SMS_RAPPORT_EVENT } from '../../services/smsService';
 
 export function ConfigurationSmsPage() {
   const navigate = useNavigate();
@@ -27,11 +28,17 @@ export function ConfigurationSmsPage() {
     isSmsConfigure().then(setInfobip);
     // Rafraîchit le compteur de SMS en direct (baisse à chaque envoi).
     const majCredits = () => setCredits(loadCreditsSms());
+    // Statistiques et derniers échecs à jour dès qu'un SMS part ou est renvoyé.
+    const majStats = () => setStats(getStatistiquesSms());
     window.addEventListener(SMS_CREDITS_EVENT, majCredits);
     window.addEventListener('storage', majCredits);
+    window.addEventListener(SMS_RAPPORT_EVENT, majStats);
+    window.addEventListener('storage', majStats);
     return () => {
       window.removeEventListener(SMS_CREDITS_EVENT, majCredits);
       window.removeEventListener('storage', majCredits);
+      window.removeEventListener(SMS_RAPPORT_EVENT, majStats);
+      window.removeEventListener('storage', majStats);
     };
   }, []);
 
@@ -114,6 +121,9 @@ export function ConfigurationSmsPage() {
         </div>
       )}
 
+      {/* Crédit Orange : solde réel, alerte « épuisé », renvoi des SMS en attente */}
+      {infobip?.configured && <CreditOrangeSms />}
+
       {/* Statistiques */}
       <div className="grid grid-cols-4 gap-4 mb-6">
         <div className="bg-white p-6 rounded-lg shadow">
@@ -130,7 +140,7 @@ export function ConfigurationSmsPage() {
         <div className="bg-white p-6 rounded-lg shadow">
           <div className="text-3xl font-bold text-red-600">{stats.echecs}</div>
           <div className="text-sm text-gray-600">SMS Échecs</div>
-          {stats.reportes > 0 && <div className="text-xs text-amber-700 mt-1">+ {stats.reportes} reporté(s), retentés plus tard</div>}
+          {stats.reportes > 0 && <div className="text-xs text-amber-700 mt-1">+ {stats.reportes} reporté(s) ou en attente de crédit</div>}
         </div>
         <div className="bg-white p-6 rounded-lg shadow">
           <div className="text-sm font-medium text-gray-700">Dernier envoi</div>

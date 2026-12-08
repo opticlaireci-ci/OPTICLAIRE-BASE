@@ -615,6 +615,25 @@ async function ownerExists(_supabase: any): Promise<boolean> {
 }
 
 // GET /setup/status — indique si l'app a déjà un propriétaire configuré.
+// GET /mode-festif — route PUBLIQUE (page de connexion, avant toute session) :
+// mode festif actif, logos festifs et textes de la page de connexion, rien d'autre. Secours de la fonction SQL
+// mode_festif_public() (MODE_FESTIF_CONNEXION_2026-12-08.sql).
+app.get(`/${ROUTE_PREFIX}/mode-festif`, async (c) => {
+  try {
+    const { data, error } = await supabaseAdmin()
+      .from('app_data').select('key, value')
+      .in('key', ['leclaire_mode_festif', 'leclaire_modes_custom', 'leclaire_login_settings']);
+    if (error) throw error;
+    const liste = (v: any) => Array.isArray(v) ? v : (Array.isArray(v?.value) ? v.value : null);
+    const lire = (cle: string) => liste((data || []).find((r: any) => r.key === cle)?.value);
+    c.header('Cache-Control', 'no-store');
+    return c.json({ success: true, data: { mode: lire('leclaire_mode_festif'), custom: lire('leclaire_modes_custom'), login: lire('leclaire_login_settings') } });
+  } catch (e) {
+    console.log('mode-festif error:', e);
+    return c.json({ success: false, error: String((e as Error)?.message || e) }, 500);
+  }
+});
+
 app.get(`/${ROUTE_PREFIX}/setup/status`, async (c) => {
   try {
     const supabase = supabaseAdmin();
@@ -883,6 +902,57 @@ async function orangeAccessToken(): Promise<string> {
   return _orangeToken.value;
 }
 
+// Réponses d'Orange quand le forfait SMS est épuisé ou expiré (POL0001 …).
+const CREDIT_SMS_EPUISE = /consumed all available units|no (more )?available units|not enough units|insufficient (units|balance|credit)|expired contract|contract (has )?expired/i;
+const MESSAGE_CREDIT_EPUISE = "Crédit SMS Orange épuisé : achetez un nouveau forfait sur developer.orange.com (compte Orange de l'entreprise). Les SMS non partis pourront ensuite être renvoyés (Configuration SMS).";
+
+// GET /sms/solde — SMS restants sur le(s) forfait(s) Orange (encadrement).
+// Orange : GET /sms/admin/v1/contracts (deux formats de réponse existent :
+// on retient tout objet portant « availableUnits »).
+app.get(`/${ROUTE_PREFIX}/sms/solde`, async (c) => {
+  const guard = await requireUser(c);
+  if (!guard.ok) return guard.res;
+  const meta = await getUserMeta(guard.userId);
+  const roles = (meta?.magasins || []).map((r) => r.role);
+  if (!roles.some((r) => SMS_ROLES.includes(r))) {
+    return c.json({ success: false, error: "Solde SMS réservé aux administrateurs, managers et responsables du Call Center." }, 403);
+  }
+  const { authHeader, baseUrl } = orangeConfig();
+  if (!authHeader) return c.json({ success: false, error: 'Orange non configuré.' }, 400);
+  try {
+    const token = await orangeAccessToken();
+    const res = await fetch(`${baseUrl}/sms/admin/v1/contracts`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      console.log('sms/solde Orange error:', res.status, JSON.stringify(data));
+      return c.json({ success: false, error: `Solde Orange illisible (HTTP ${res.status}).` }, 502);
+    }
+    const maintenant = Date.now();
+    const contrats: Array<{ pays: string; unites: number; expire: string | null; statut: string | null; offre: string; actif: boolean }> = [];
+    const parcourir = (v: any): void => {
+      if (Array.isArray(v)) { v.forEach(parcourir); return; }
+      if (!v || typeof v !== 'object') return;
+      if (v.availableUnits !== undefined && Number.isFinite(Number(v.availableUnits))) {
+        const expire = v.expires || v.expirationDate || v.expirationTime || null;
+        const statut = v.status ? String(v.status) : null;
+        const expireMs = expire ? Date.parse(String(expire)) : NaN;
+        const actif = !(statut && /expired|inactive|suspended/i.test(statut)) && !(Number.isFinite(expireMs) && expireMs < maintenant);
+        contrats.push({ pays: String(v.country || ''), unites: Number(v.availableUnits), expire: expire ? String(expire) : null, statut, offre: String(v.offerName || v.scDescription || v.service || ''), actif });
+        return;
+      }
+      Object.values(v).forEach(parcourir);
+    };
+    parcourir(data);
+    const utilisables = contrats.filter((x) => x.actif).reduce((n, x) => n + x.unites, 0);
+    return c.json({ success: true, data: { unites: utilisables, contrats, lu: new Date().toISOString() } });
+  } catch (e) {
+    console.log('sms/solde error:', e);
+    return c.json({ success: false, error: String((e as Error)?.message || e) }, 500);
+  }
+});
+
 // GET /sms/status — indique si Orange est configuré (sans révéler les secrets)
 app.get(`/${ROUTE_PREFIX}/sms/status`, (c) => {
   const { authHeader, senderAddress, senderName } = orangeConfig();
@@ -1066,6 +1136,12 @@ app.post(`/${ROUTE_PREFIX}/sms/send`, async (c) => {
       vars.forEach((v, i) => { msg = msg.replace(new RegExp(`%${i + 1}`, 'g'), v); });
       if (ex?.messageId) msg = `[${ex.messageId}] ${msg}`;
       console.log('sms/send Orange error:', res.status, JSON.stringify(data));
+      // Forfait Orange épuisé ou expiré : rien ne partira avant le rachat d'un
+      // forfait. Code dédié : l'application garde ces SMS « en attente » pour
+      // pouvoir les renvoyer une fois le crédit rechargé.
+      if (CREDIT_SMS_EPUISE.test(msg)) {
+        return c.json({ success: false, code: 'CREDIT_SMS_EPUISE', error: MESSAGE_CREDIT_EPUISE, detail: msg }, 402);
+      }
       return c.json({ success: false, error: msg }, 502);
     }
     const ref = String(data?.outboundSMSMessageRequest?.resourceURL || '');

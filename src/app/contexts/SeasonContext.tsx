@@ -1,8 +1,7 @@
 import { createContext, useContext, useCallback, useEffect, useMemo, useState } from 'react';
 import { useLiveData } from '../hooks/useLiveData';
 import { useAuth } from './AuthContext';
-import { publicAnonKey } from '../../../utils/supabase/info';
-import { kvRestUrl } from '../utils/supabaseClient';
+import { lireReglagesConnexion } from '../utils/reglagesConnexion';
 import { SEASON_MODES } from '../config/seasonModes';
 import type { SeasonId, SeasonMode } from '../config/seasonModes';
 import { setVisibleInterval } from '../utils/visibleInterval';
@@ -23,28 +22,8 @@ import { setVisibleInterval } from '../utils/visibleInterval';
 const KEY = 'leclaire_mode_festif';
 const CUSTOM_KEY = 'leclaire_modes_custom';
 
-// Lecture ANONYME (sans session) du store partagé, pour que la page de connexion
-// affiche le MÊME mode/logo/animation que les autres appareils, même avant toute
-// authentification. Lecture seule ; en cas d'échec (RLS/réseau) on garde le cache
-// local. Le store KV Supabase expose les documents `app_data` sous la clé
-// `app_data:<clé>` avec une valeur `{ value: [...] }`.
-async function lireAnon<T>(cle: string): Promise<T[] | null> {
-  try {
-    // fetch BRUT vers PostgREST avec la clé anon EXPLICITE : on évite que
-    // supabase-js attache un éventuel jeton de session périmé (qui provoquerait
-    // un 401 au lieu d'une lecture anonyme). Lecture seule, échec silencieux.
-    const url = kvRestUrl(cle);
-    const res = await fetch(url, {
-      headers: { apikey: publicAnonKey, Authorization: `Bearer ${publicAnonKey}` },
-    });
-    if (!res.ok) return null;
-    const rows = await res.json();
-    const v = Array.isArray(rows) && rows[0]?.value?.value;
-    return Array.isArray(v) ? (v as T[]) : null;
-  } catch {
-    return null;
-  }
-}
+// Lecture ANONYME du mode festif partagé (page de connexion, avant toute
+// session) : voir utils/reglagesConnexion.ts.
 
 interface SeasonCtx {
   mode: SeasonId;
@@ -146,25 +125,27 @@ function LocalSeason({ children }: { children: React.ReactNode }) {
 
   // Synchronisation pré-connexion : on va chercher le mode partagé dans le cloud
   // (lecture anonyme) pour que navigateur ET mobile affichent le même mode/logo/
-  // animation sur la page de connexion. Polling toutes les 30 s pour que les
+  // animation sur la page de connexion. Relecture régulière pour que les
   // appareils déjà sur la page login se mettent à jour quand l'admin change le
   // mode, sans exiger un rechargement manuel.
   useEffect(() => {
     let alive = true;
 
     async function syncFromCloud() {
-      const rows = await lireAnon<{ mode: SeasonId; actif?: boolean }>(KEY);
-      if (alive && rows && rows[0]) {
+      const lu = await lireReglagesConnexion();
+      if (!alive || !lu) return;
+      // Logos personnalisés d'abord : le mode actif peut en être un.
+      if (lu.custom) {
+        setCustomState(lu.custom as SeasonMode[]);
+        try { localStorage.setItem(CUSTOM_KEY, JSON.stringify(lu.custom)); } catch {}
+      }
+      const rows = lu.mode;
+      if (rows && rows[0]) {
         const m = rows[0].mode ?? 'aucun';
         const a = rows[0].actif !== false;
         setModeState(m);
         setActifState(a);
         try { localStorage.setItem(KEY, JSON.stringify([{ mode: m, actif: a }])); } catch {}
-      }
-      const cust = await lireAnon<SeasonMode>(CUSTOM_KEY);
-      if (alive && cust) {
-        setCustomState(cust);
-        try { localStorage.setItem(CUSTOM_KEY, JSON.stringify(cust)); } catch {}
       }
     }
 

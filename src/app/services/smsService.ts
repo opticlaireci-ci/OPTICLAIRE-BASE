@@ -22,6 +22,8 @@ export interface SmsRapport {
   erreur?: string;
   /** Nombre de SMS facturés par Orange pour ce message (selon longueur et caractères). */
   segments?: number;
+  /** SMS automatique : modèle de la Configuration SMS (pour le renvoyer à l'identique). */
+  modele?: ModeleSms;
 }
 
 // ── Nombre de SMS facturés pour un texte (norme GSM des opérateurs) ──────────
@@ -323,8 +325,10 @@ export async function envoyerSmsReel(params: {
   modele?: ModeleSms;
   /** Envois quotidiens : un refus temporaire (quota, droits, réseau) est « Reporté », pas « Échec ». */
   reporterSiTemporaire?: boolean;
-}): Promise<{ success: boolean; error?: string; temporaire?: boolean }> {
-  const id = `${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+  /** Renvoi d'un SMS resté en attente : la même ligne du rapport est mise à jour. */
+  idExistant?: string;
+}): Promise<{ success: boolean; error?: string; temporaire?: boolean; creditEpuise?: boolean }> {
+  const id = params.idExistant || `${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
   const base: SmsRapport = {
     id,
     nature: params.nature || 'SMS Personnalisé',
@@ -333,6 +337,7 @@ export async function envoyerSmsReel(params: {
     resultat: 'En cours',
     date: new Date().toISOString(),
     message: params.message,
+    ...(params.modele ? { modele: params.modele } : {}),
   };
 
   if (!params.telephone?.trim() || !params.message?.trim()) {
@@ -377,6 +382,15 @@ export async function envoyerSmsReel(params: {
       return { success: true };
     }
     const error = json?.error || `Erreur serveur (HTTP ${res.status})`;
+    // Crédit Orange épuisé : aucun SMS ne part avant le rachat d'un forfait. Le
+    // SMS reste « Reporté » (en attente de crédit) pour être renvoyé ensuite.
+    if (json?.code === 'CREDIT_SMS_EPUISE' || RAISON_CREDIT_EPUISE.test(String(error))) {
+      upsertRapport({ ...base, resultat: 'Reporté', erreur: MESSAGE_CREDIT_EPUISE });
+      const c = loadCreditsSms();
+      if (c.total > 0 && c.restant > 0) persistCredits({ total: c.total, restant: 0 });
+      logger.warn('❌ SMS en attente : crédit Orange épuisé');
+      return { success: false, error: MESSAGE_CREDIT_EPUISE, temporaire: true, creditEpuise: true };
+    }
     // Quota, droits, serveur indisponible : refus temporaire (à réessayer plus tard).
     const temporaire = res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500;
     upsertRapport({ ...base, resultat: temporaire && params.reporterSiTemporaire ? 'Reporté' : 'Échec', erreur: error });
@@ -386,6 +400,100 @@ export async function envoyerSmsReel(params: {
     const error = String((err as Error)?.message || err);
     upsertRapport({ ...base, resultat: params.reporterSiTemporaire ? 'Reporté' : 'Échec', erreur: error });
     return { success: false, error, temporaire: true };
+  }
+}
+
+// ── Crédit Orange épuisé : SMS en attente, renvoyés après recharge ──────────
+
+export const MESSAGE_CREDIT_EPUISE = "Crédit SMS Orange épuisé : achetez un nouveau forfait sur developer.orange.com (compte Orange de l'entreprise). Les SMS non partis pourront ensuite être renvoyés (Configuration SMS).";
+/** Raison d'un SMS bloqué faute de crédit (message de l'application ou réponse brute d'Orange). */
+export const RAISON_CREDIT_EPUISE = /crédit sms orange épuisé|consumed all available units|no (more )?available units|expired contract|contract (has )?expired/i;
+
+const MODELE_PAR_NATURE: Record<string, ModeleSms> = {
+  'Bienvenue Client': 'bienvenue',
+  'Anniversaire': 'anniversaire',
+  'Retrait Lunettes': 'retrait',
+  'Remerciement Vente': 'vente',
+  'Renouvellement Verres': 'renouvellement',
+};
+const JOUR_MS = 24 * 60 * 60 * 1000;
+const memeJour = (a: string, b: Date) => { const d = new Date(a); return d.getFullYear() === b.getFullYear() && d.getMonth() === b.getMonth() && d.getDate() === b.getDate(); };
+
+/**
+ * SMS restés bloqués faute de crédit Orange (30 derniers jours), à renvoyer une
+ * fois le forfait racheté. Un vœu d'anniversaire d'un autre jour n'est pas
+ * renvoyé (il arriverait en retard).
+ */
+export function smsEnAttenteDeCredit(rapports: SmsRapport[] = loadRapport(), maintenant = new Date()): SmsRapport[] {
+  const limite = maintenant.getTime() - 30 * JOUR_MS;
+  // Le rapport va du plus récent au plus ancien. Un SMS déjà reparti ensuite
+  // (tournée quotidienne retentée, renvoi) ou déjà en attente plus récemment,
+  // pour le même numéro et le même motif, n'est pas renvoyé une 2e fois.
+  const dejaTraites = new Set<string>();
+  const resultat: SmsRapport[] = [];
+  for (const r of rapports) {
+    const cle = `${normaliserTelephone(r.telephone || '') || r.telephone}|${r.nature}`;
+    const enAttente = (r.resultat === 'Reporté' || r.resultat === 'Échec')
+      && RAISON_CREDIT_EPUISE.test(r.erreur || '')
+      && !!r.telephone && !!r.message
+      && new Date(r.date).getTime() >= limite
+      && !(r.nature === 'Anniversaire' && !memeJour(r.date, maintenant));
+    if (enAttente && !dejaTraites.has(cle)) resultat.push(r);
+    if (enAttente || ['Envoyé', 'Livré', 'En cours', 'Incertain'].includes(r.resultat)) dejaTraites.add(cle);
+  }
+  return resultat;
+}
+
+/** Le dernier essai d'envoi a-t-il été refusé faute de crédit ? (bandeau d'alerte) */
+export function creditSmsEpuise(rapports: SmsRapport[] = loadRapport()): boolean {
+  const dernier = rapports.find(r => r.resultat !== 'En cours' && r.resultat !== 'Ignoré - Call Center');
+  return !!dernier && RAISON_CREDIT_EPUISE.test(dernier.erreur || '') && dernier.resultat !== 'Envoyé' && dernier.resultat !== 'Livré';
+}
+
+/**
+ * Renvoie, un par un, les SMS restés en attente faute de crédit (même ligne du
+ * rapport, même texte). S'arrête au premier refus temporaire : crédit encore
+ * épuisé, quota horaire… Les autres restent en attente.
+ */
+export async function renvoyerSmsEnAttente(onProgres?: (fait: number, total: number) => void): Promise<{ envoyes: number; restants: number; erreur?: string }> {
+  const liste = smsEnAttenteDeCredit();
+  let envoyes = 0;
+  for (let i = 0; i < liste.length; i++) {
+    const r = liste[i];
+    onProgres?.(i, liste.length);
+    const res = await envoyerSmsReel({
+      client: r.client, telephone: r.telephone, message: r.message, nature: r.nature,
+      modele: r.modele || MODELE_PAR_NATURE[r.nature], idExistant: r.id,
+    });
+    if (res.success) { envoyes++; continue; }
+    if (res.temporaire) {
+      // Quota horaire, réseau… : le SMS reste en attente tel qu'il était.
+      if (!res.creditEpuise) upsertRapport(r);
+      return { envoyes, restants: smsEnAttenteDeCredit().length, erreur: res.error };
+    }
+    // Refus définitif (numéro invalide…) : la raison est notée, on passe au suivant.
+  }
+  onProgres?.(liste.length, liste.length);
+  return { envoyes, restants: smsEnAttenteDeCredit().length };
+}
+
+export interface SoldeOrange { unites: number; contrats: Array<{ pays: string; unites: number; expire: string | null; statut: string | null; offre: string; actif: boolean }>; lu: string }
+
+/** SMS restants sur le forfait Orange (lu chez Orange par la fonction serveur). */
+export async function lireSoldeOrange(): Promise<{ solde?: SoldeOrange; erreur?: string }> {
+  try {
+    const res = await serverFetch('/sms/solde');
+    const json = await res.json().catch(() => ({}));
+    const d = json?.data;
+    // Réponse vérifiée : une réponse inattendue ne doit jamais casser l'écran.
+    if (res.ok && json?.success && d && Number.isFinite(Number(d.unites))) {
+      return { solde: { unites: Number(d.unites), contrats: Array.isArray(d.contrats) ? d.contrats : [], lu: String(d.lu || new Date().toISOString()) } };
+    }
+    if (res.ok && json?.success) return { erreur: 'Fonction serveur à redéployer pour lire le solde Orange.' };
+    if (res.status === 404) return { erreur: 'Fonction serveur à redéployer pour lire le solde Orange.' };
+    return { erreur: json?.error || `Solde illisible (HTTP ${res.status})` };
+  } catch (e: any) {
+    return { erreur: String(e?.message || e) };
   }
 }
 

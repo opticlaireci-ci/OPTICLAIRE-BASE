@@ -70,6 +70,9 @@ export const SERVER_BASE = `${supabaseUrl}/functions/v1/${SERVER_FUNCTION_NAME}`
 // connexion, thème saisonnier) — avant toute session, donc hors edge function.
 export const KV_TABLE_NAME = 'kv_store_10865fd7';
 
+/** Fonction SQL publique : mode festif et logos festifs (page de connexion). */
+export const modeFestifRpcUrl = `${supabaseUrl}/rest/v1/rpc/mode_festif_public`;
+
 /** URL PostgREST de lecture anonyme d'une clé `app_data:<cle>` du KV store. */
 export const kvRestUrl = (cle: string) =>
   `${supabaseUrl}/rest/v1/${KV_TABLE_NAME}`

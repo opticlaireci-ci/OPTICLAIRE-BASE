@@ -8,6 +8,7 @@ import { supabase, kvRestUrl, KV_TABLE_NAME, serverFetch } from '../utils/supaba
 import { LOGIN_SETTINGS_KEY, DEFAULT_LOGIN_SETTINGS } from '../constants/loginSettings';
 import type { LoginSettings } from '../constants/loginSettings';
 import { useSeason } from '../contexts/SeasonContext';
+import { lireReglagesConnexion } from '../utils/reglagesConnexion';
 import { projectId, publicAnonKey } from '../../../utils/supabase/info';
 import { SeasonEffects } from '../components/SeasonEffects';
 import { TENANT } from '../config/tenant';
@@ -299,13 +300,9 @@ function LoginForm() {
   useEffect(() => {
     async function fetchLoginSettings() {
       try {
-        const url = kvRestUrl(LOGIN_SETTINGS_KEY);
-        const res = await fetch(url, {
-          headers: { apikey: publicAnonKey, Authorization: `Bearer ${publicAnonKey}` },
-        });
-        if (!res.ok) return;
-        const rows = await res.json();
-        const v = Array.isArray(rows) && rows[0]?.value?.value;
+        // Réglages enregistrés dans app_data : lus par la fonction publique
+        // (voir utils/reglagesConnexion.ts), plus par l'ancien emplacement KV.
+        const v = (await lireReglagesConnexion())?.login;
         if (!Array.isArray(v) || !v[0]) return;
         const fresh = { ...DEFAULT_LOGIN_SETTINGS, ...v[0] };
         setSettings(fresh);

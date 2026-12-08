@@ -18,14 +18,17 @@ import { clesCacheSecours } from './cacheSecours';
 /**
  * Jamais purgé à la déconnexion : les écritures pas encore envoyées au serveur
  * (une vente saisie hors ligne serait perdue si la session expire), les
- * compteurs de numérotation (n° de reçu), la liste des magasins et l'identité
- * de l'enseigne.
+ * compteurs de numérotation (n° de reçu), la liste des magasins, l'identité
+ * de l'enseigne et le mode festif.
  */
 function aConserver(cle: string): boolean {
   return cle === 'leclaire_pending_cloud_writes_v2' || cle.startsWith('leclaire_counter_')
     // Liste des magasins et identité de l'enseigne : aucune donnée personnelle.
     // Effacées, l'application repartait sur les 9 magasins de départ.
-    || cle === 'leclaire_magasins' || cle === 'leclaire_tenant_config';
+    || cle === 'leclaire_magasins' || cle === 'leclaire_tenant_config'
+    // Mode festif, logos festifs et textes de la page de connexion : réglages
+    // d'affichage, montrés dès la page de connexion (avant même le réseau).
+    || cle === 'leclaire_mode_festif' || cle === 'leclaire_modes_custom' || cle === 'leclaire_login_settings';
 }
 
 export function purgeBusinessCaches(): void {
