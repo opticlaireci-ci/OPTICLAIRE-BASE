@@ -17,7 +17,8 @@ import { createContext, useContext, useState, useEffect, useRef, useCallback, Re
 import { supabase, authHeaders, getValidAccessToken, refreshAccessToken, serverFetch, KV_TABLE_NAME } from '../utils/supabaseClient';
 import type { UserRole } from '../utils/permissions';
 import { isTransientNetworkError } from '../utils/networkErrors';
-import { clesVoir, sansClesVoir } from '../utils/actionRights';
+import { clesVoir, sansClesVoir, estAdministrateur } from '../utils/actionRights';
+import { marquerOngletConnecte, oublierOngletConnecte, ongletDejaConnecte, autreOngletOuvert, repondrePresence } from '../utils/ongletSession';
 import { purgeBusinessCaches } from '../utils/secureStorage';
 import { hydrateVentes, subscribeVentesRealtime } from '../services/ventesHydration';
 import { hydrateAssurance, subscribeAssuranceRealtime } from '../services/assuranceHydration';
@@ -57,7 +58,7 @@ export interface LoginResult {
 interface AuthContextType {
   user: User | null;
   login: (email: string, password: string) => Promise<LoginResult>;
-  logout: () => void;
+  logout: (options?: { cetAppareilSeulement?: boolean }) => void;
   isAuthenticated: boolean;
   isLoading: boolean;
   setMagasinActuel: (magasinId: string) => void;
@@ -88,8 +89,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Session restaurée INSTANTANÉMENT depuis le cache : l'app s'affiche tout de
   // suite (plus d'écran blanc de plusieurs secondes au démarrage / à l'actualisation),
   // puis le profil est revalidé en arrière-plan via l'edge function `/me`.
-  const [user, setUser] = useState<User | null>(() => readCachedUser());
-  const [isLoading, setIsLoading] = useState(() => !readCachedUser());
+  // Administrateur qui rouvre la page (onglet neuf, sans autre onglet ouvert) :
+  // on n'affiche pas l'application avant d'avoir vérifié (voir ongletSession.ts).
+  const [user, setUser] = useState<User | null>(() => {
+    const u = readCachedUser();
+    return u && estAdministrateur(u) && !ongletDejaConnecte() ? null : u;
+  });
+  const [isLoading, setIsLoading] = useState(() => {
+    const u = readCachedUser();
+    return !u || (estAdministrateur(u) && !ongletDejaConnecte());
+  });
 
   // Confirme au gardien de démarrage (public/boot-guard.js) que l'application
   // s'est affichée et tient quelques secondes. Sans cette confirmation (plantage,
@@ -345,10 +354,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let mounted = true;
 
+    // Administrateur : session terminée si la page a été fermée puis rouverte
+    // (aucun autre onglet de l'application ouvert). Seulement sur cet appareil.
+    const fermerSiPageFermee = async (profil: User): Promise<boolean> => {
+      if (!estAdministrateur(profil) || ongletDejaConnecte()) { marquerOngletConnecte(); return false; }
+      if (await autreOngletOuvert()) { marquerOngletConnecte(); return false; }
+      logger.log('🔒 Page fermée puis rouverte : session administrateur terminée sur cet appareil.');
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      localStorage.removeItem('leclaire_current_user');
+      localStorage.removeItem('leclaire_magasin_actuel');
+      purgeBusinessCaches();
+      return true;
+    };
+
+    const demarrer = async () => {
     // Démarrage instantané : si un profil est en cache, on lance TOUT DE SUITE
     // l'hydratation des données (sans attendre la revalidation réseau du profil).
     const cached = readCachedUser();
-    if (cached) startBusinessHydration(cached);
+    if (cached) {
+      if (await fermerSiPageFermee(cached)) {
+        if (mounted) { setUser(null); setIsLoading(false); }
+        return;
+      }
+      if (!mounted) return;
+      setUser(prev => prev ?? cached);
+      setIsLoading(false); // démarrage instantané avec le profil en cache
+      startBusinessHydration(cached);
+    }
 
     // 1) Restauration de session au démarrage (revalidation en arrière-plan).
     // Délai maximum : une session périmée dont le renouvellement ne répond pas
@@ -372,7 +404,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         18000,
         'Chargement du profil trop long.'
       );
-        if (mounted && userProfile) {
+        if (mounted && userProfile && await fermerSiPageFermee(userProfile)) {
+          setUser(null);
+        } else if (mounted && userProfile) {
           setUser(userProfile);
           localStorage.setItem('leclaire_current_user', JSON.stringify(userProfile));
           startBusinessHydration(userProfile);
@@ -405,6 +439,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setIsLoading(false);
       }
     });
+    };
+    void demarrer();
 
     // 2) Réagir aux changements de session (logout dans un autre onglet, refresh…)
     const { data: sub } = supabase.auth.onAuthStateChange((event) => {
@@ -475,6 +511,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         };
       }
 
+      // Cet onglet a ouvert la session : un rechargement ne la fermera pas.
+      marquerOngletConnecte();
       setUser(userProfile);
       localStorage.setItem('leclaire_current_user', JSON.stringify(userProfile));
       startBusinessHydration(userProfile);
@@ -493,13 +531,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (options?: { cetAppareilSeulement?: boolean }) => {
     try {
       logger.log('👋 Déconnexion Supabase...');
       cleanupHydrationRef.current?.();
       cleanupHydrationRef.current = null;
       hydratingForRef.current = null;
-      await supabase.auth.signOut();
+      oublierOngletConnecte();
+      await supabase.auth.signOut(options?.cetAppareilSeulement ? { scope: 'local' } : undefined);
       setUser(null);
       localStorage.removeItem('leclaire_current_user');
       localStorage.removeItem('leclaire_magasin_actuel');
@@ -513,10 +552,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // Onglet connecté : répond aux nouveaux onglets (une page encore ouverte
+  // n'est pas une page fermée, voir ongletSession.ts).
+  const connecte = !!user;
+  useEffect(() => {
+    if (!connecte || typeof window === 'undefined') return;
+    return repondrePresence();
+  }, [connecte]);
+
   // Déconnexion automatique après 10 minutes sans activité.
   // Fonctionne sur desktop et mobile : clavier/souris/tactile/scroll.
+  // Super administrateur et administrateur : jamais (déconnexion à la
+  // fermeture de la page, voir ongletSession.ts).
+  const administrateur = estAdministrateur(user);
   useEffect(() => {
-    if (!user || typeof window === 'undefined') return;
+    if (!user || administrateur || typeof window === 'undefined') return;
 
     const INACTIVITY_LIMIT_MS = 10 * 60 * 1000;
     let lastActivity = Date.now();
@@ -549,7 +599,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       events.forEach(event => window.removeEventListener(event, markActivity));
       window.removeEventListener('visibilitychange', checkInactivity);
     };
-  }, [user, logout]);
+  }, [user, administrateur, logout]);
 
   const setMagasinActuel = (magasinId: string) => {
     if (!user) return;

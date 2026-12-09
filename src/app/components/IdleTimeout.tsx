@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
+import { estAdministrateur } from '../utils/actionRights';
 
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 // Déconnexion automatique après 10 minutes sans activité.
@@ -20,7 +21,11 @@ const ACTIVITY_EVENTS = [
 ] as const;
 
 export function IdleTimeout() {
-  const { isAuthenticated, logout } = useAuth();
+  const { isAuthenticated, logout, user } = useAuth();
+  // Super administrateur et administrateur : pas de déconnexion pour
+  // inactivité ; leur session se termine à la fermeture de la page
+  // (voir utils/ongletSession.ts).
+  const administrateur = estAdministrateur(user);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
@@ -46,7 +51,7 @@ export function IdleTimeout() {
   }, [logout]);
 
   useEffect(() => {
-    if (!isAuthenticated) {
+    if (!isAuthenticated || administrateur) {
       if (intervalRef.current) clearInterval(intervalRef.current);
       return;
     }
@@ -71,7 +76,7 @@ export function IdleTimeout() {
       window.removeEventListener('focus', onVisible);
       window.removeEventListener('pageshow', onVisible);
     };
-  }, [isAuthenticated, markActivity, checkIdle]);
+  }, [isAuthenticated, administrateur, markActivity, checkIdle]);
 
   return null;
 }

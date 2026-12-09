@@ -66,7 +66,14 @@
         }
       }
     } catch (e) { /* localStorage inaccessible */ }
+    // La marque « onglet connecté » des administrateurs (fin de session à la
+    // fermeture de la page) suit la session : gardée si la session l'est.
+    var marqueOnglet = null;
+    try { marqueOnglet = sessionStorage.getItem('opticlaire_onglet_connecte'); } catch (e) { /* ignore */ }
     try { sessionStorage.clear(); } catch (e) { /* ignore */ }
+    if (avecSession && marqueOnglet) {
+      try { sessionStorage.setItem('opticlaire_onglet_connecte', marqueOnglet); } catch (e) { /* ignore */ }
+    }
     try {
       if (window.caches && caches.keys) caches.keys().then(function (ks) { ks.forEach(function (k) { caches.delete(k); }); });
     } catch (e) { /* ignore */ }
